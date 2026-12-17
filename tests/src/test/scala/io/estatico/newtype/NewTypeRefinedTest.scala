@@ -56,9 +56,9 @@ class NewTypeRefinedTest extends AnyFlatSpec with Matchers {
 
   // Regression: when a @newtype wraps a refined type AND declares an instance method
   // whose body uses `value.value` (param accessor + Refined's .value), the plugin's
-  // rewriteBodyStr replaces *both* word-boundary matches of `value`, producing
+  // former textual rewrite of method bodies replaced *both* word-boundary matches of `value`, producing
   //   $this$.asInstanceOf[RefinedEmailString].$this$.asInstanceOf[RefinedEmailString]
-  // and the compiler reports:
+  // and the compiler reported:
   //   value $this is not a member of ...RefinedEmailString,
   //   but could be made available as an extension method.
   it should "expose instance methods that access .value on the wrapped Refined" in {

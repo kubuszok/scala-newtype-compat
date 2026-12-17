@@ -50,7 +50,7 @@ object NewTypeAccessorWithInstanceMethodsTest {
   }
 
   @newtype final case class Email(value: String) {
-    // Instance methods reference `value` internally — that already works via `rewriteBodyStr`.
+    // Instance methods reference `value` internally: it resolves to the accessor in the Ops class.
     def domain: Option[String] = value.split('@').toList.lastOption
     def isEmpty: Boolean = value.isEmpty
   }

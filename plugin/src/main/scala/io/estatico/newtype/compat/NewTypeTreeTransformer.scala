@@ -105,10 +105,10 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
 
     // Extract constructor parameters — must be exactly one parameter list with one param
     val vparamss = constr.trailingParamss
-    val (reprNameStr, reprTpt, reprTypeStr, isPrivate) = vparamss match
+    val (reprNameStr, reprTypeStr, isPrivate) = vparamss match
       case List(List(vd: ValDef)) =>
         val priv = vd.mods.is(Private) || vd.mods.is(Protected)
-        (vd.name.toString, vd.tpt, plain(vd.tpt), priv)
+        (vd.name.toString, plain(vd.tpt), priv)
       case _ =>
         throw new IllegalArgumentException(
           s"@${if params.isSubtype then "newsubtype" else "newtype"} $nameStr must have exactly one parameter"
@@ -233,7 +233,7 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
     // for nested objects and produces source that won't reparse).
     val parsed = parseStats(source)
     val stats =
-      if hasOpsMethods then addInstanceMethods(parsed, name.toTermName, instanceMethods, reprNameStr, reprTpt)
+      if hasOpsMethods then addInstanceMethods(parsed, name.toTermName, instanceMethods)
       else parsed
     companionOpt match
       case None            => stats
@@ -264,22 +264,24 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
     * prints as `Id = : TC`), and a signature assembled by hand would have to copy every part of a method — type
     * parameters with bounds, modifiers, `implicit`/`using` clauses, default arguments, annotations. Moving the tree
     * keeps all of them, and keeps the source positions, so an error in a method body is reported on the user's line.
+    *
+    * The bodies are not changed either. A bare reference to the constructor parameter resolves to the accessor that the
+    * Ops class declares (`def value: Repr = $this$.asInstanceOf[Repr]`) by normal scoping, so a lambda parameter,
+    * method parameter, pattern variable or local definition of the same name shadows it as it does in the class the
+    * user wrote. io.estatico newtype's macro does the same on Scala 2.
     */
   private def addInstanceMethods(
       stats: List[Tree],
       companionName: TermName,
-      methods: List[Tree],
-      reprNameStr: String,
-      reprTpt: Tree
+      methods: List[Tree]
   )(using Context): List[Tree] =
     val defs = methods.map {
-      case dd: DefDef =>
-        cpy.DefDef(dd)(rhs = rewriteBody(dd.rhs, reprNameStr, reprTpt))
+      case dd: DefDef => dd
       case vd: ValDef =>
         // A `val` in the body becomes a `def`: Ops is created anew by every implicit conversion,
         // so a field in it would be evaluated on every call anyway.
         val mods = vd.mods.withFlags(vd.mods.flags &~ (Lazy | Mutable))
-        untpd.DefDef(vd.name, Nil, vd.tpt, rewriteBody(vd.rhs, reprNameStr, reprTpt)).withMods(mods).withSpan(vd.span)
+        untpd.DefDef(vd.name, Nil, vd.tpt, vd.rhs).withMods(mods).withSpan(vd.span)
     }
     stats.map {
       case md: ModuleDef if md.name == companionName =>
@@ -291,18 +293,6 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
         untpd.ModuleDef(md.name, cpy.Template(md.impl)(body = body)).withMods(md.mods).withSpan(md.span)
       case other => other
     }
-
-  /** Rewrite method body: replace bare references to the constructor param with `$this$.asInstanceOf[ReprType]`. Done
-    * at the tree level — only `Ident(reprName)` is replaced. Member selections like `Select(_, reprName)` (e.g.
-    * `Refined.value` when the param is also named `value`) are intentionally left alone.
-    */
-  private def rewriteBody(body: Tree, reprNameStr: String, reprTpt: Tree)(using Context): Tree =
-    val rewriter = new UntypedTreeMap:
-      override def transform(tree: Tree)(using Context): Tree = tree match
-        case Ident(name) if name.isTermName && name.toString == reprNameStr =>
-          TypeApply(Select(Ident(termName("$this$")), nme.asInstanceOf_), List(reprTpt)).withSpan(tree.span)
-        case _ => super.transform(tree)
-    rewriter.transform(body)
 
   /** Print a type parameter of the newtype as source, from its tree.
     *
