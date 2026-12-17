@@ -105,10 +105,10 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
 
     // Extract constructor parameters — must be exactly one parameter list with one param
     val vparamss = constr.trailingParamss
-    val (reprNameStr, reprTypeStr, isPrivate) = vparamss match
+    val (reprNameStr, reprTpt, reprTypeStr, isPrivate) = vparamss match
       case List(List(vd: ValDef)) =>
         val priv = vd.mods.is(Private) || vd.mods.is(Protected)
-        (vd.name.toString, plain(vd.tpt), priv)
+        (vd.name.toString, vd.tpt, plain(vd.tpt), priv)
       case _ =>
         throw new IllegalArgumentException(
           s"@${if params.isSubtype then "newsubtype" else "newtype"} $nameStr must have exactly one parameter"
@@ -139,9 +139,10 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
     else s"Any { type $nameStr$$newtype }"
 
     // Build Ops class for accessor or instance methods
-    val opsCode = if instanceMethods.nonEmpty && params.optimizeOps then
-      buildOpsCodeFromMethods(nameStr, reprNameStr, reprTypeStr, instanceMethods, tparams, tparamsDeclDef)
-    else if !isPrivate && params.optimizeOps then
+    // The Ops class is generated with the accessor only: the user's instance methods are appended to
+    // it as trees after parsing (see `addInstanceMethods`), they are never printed.
+    val hasOpsMethods = instanceMethods.nonEmpty && params.optimizeOps
+    val opsCode = if (hasOpsMethods || !isPrivate) && params.optimizeOps then
       s"""
          |  implicit class Ops$$$$newtype$tparamsDeclDef(val $$this$$: Type$tparamsRef) {
          |    def $reprNameStr: $reprTypeStr = $$this$$.asInstanceOf[$reprTypeStr]
@@ -230,7 +231,10 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
     // Parse the generated source code into untyped trees, then splice the companion's body
     // structurally (rather than via tree.show round-trip — which emits the `module` soft keyword
     // for nested objects and produces source that won't reparse).
-    val stats = parseStats(source)
+    val parsed = parseStats(source)
+    val stats =
+      if hasOpsMethods then addInstanceMethods(parsed, name.toTermName, instanceMethods, reprNameStr, reprTpt)
+      else parsed
     companionOpt match
       case None            => stats
       case Some(companion) =>
@@ -251,64 +255,54 @@ class NewTypeTreeTransformer extends UntypedTreeMap:
           case other => other
         }
 
-  private def buildOpsCodeFromMethods(
-      nameStr: String,
-      reprNameStr: String,
-      reprTypeStr: String,
+  private val OpsClassName = "Ops$$newtype"
+
+  /** Append the user's instance methods to the generated `Ops$$newtype` class of the companion `companionName`.
+    *
+    * The methods are moved as trees. They are not printed and parsed again: `Tree#show` is not a source printer (a
+    * `match` or an interpolated string it prints does not parse back, a type-parameter clause with a context bound
+    * prints as `Id = : TC`), and a signature assembled by hand would have to copy every part of a method — type
+    * parameters with bounds, modifiers, `implicit`/`using` clauses, default arguments, annotations. Moving the tree
+    * keeps all of them, and keeps the source positions, so an error in a method body is reported on the user's line.
+    */
+  private def addInstanceMethods(
+      stats: List[Tree],
+      companionName: TermName,
       methods: List[Tree],
-      tparams: List[TypeDef],
-      tparamsDeclWithBounds: String
-  )(using Context): String =
-    // Keep the bounds: `C <: X` must hold for `Type[C]` to be well-formed
-    val tparamsDecl = tparamsDeclWithBounds
-    val tparamsRef = if tparams.isEmpty then "" else s"[${tparams.map(tp => tp.name.toString).mkString(", ")}]"
-
-    val methodStrs = methods.map {
+      reprNameStr: String,
+      reprTpt: Tree
+  )(using Context): List[Tree] =
+    val defs = methods.map {
       case dd: DefDef =>
-        val methodParams = dd.paramss
-          .map { paramClause =>
-            paramClause
-              .map {
-                case vd: ValDef  => s"${vd.name}: ${plain(vd.tpt)}"
-                case td: TypeDef => plain(td)
-              }
-              .mkString(", ")
-          }
-          .map(p => s"($p)")
-          .mkString
-        val retType = if dd.tpt.isEmpty then "" else s": ${plain(dd.tpt)}"
-        val body = rewriteBodyStr(dd.rhs, reprNameStr, reprTypeStr)
-        s"    def ${dd.name}$methodParams$retType = $body"
+        cpy.DefDef(dd)(rhs = rewriteBody(dd.rhs, reprNameStr, reprTpt))
       case vd: ValDef =>
-        val retType = if vd.tpt.isEmpty then "" else s": ${plain(vd.tpt)}"
-        val body = rewriteBodyStr(vd.rhs, reprNameStr, reprTypeStr)
-        s"    def ${vd.name}$retType = $body"
+        // A `val` in the body becomes a `def`: Ops is created anew by every implicit conversion,
+        // so a field in it would be evaluated on every call anyway.
+        val mods = vd.mods.withFlags(vd.mods.flags &~ (Lazy | Mutable))
+        untpd.DefDef(vd.name, Nil, vd.tpt, rewriteBody(vd.rhs, reprNameStr, reprTpt)).withMods(mods).withSpan(vd.span)
     }
-
-    // Always include the constructor-param accessor (`def value: Repr`, etc.) alongside any
-    // user-declared instance methods. Without this, code like `email.value` from outside the
-    // newtype's body fails to resolve whenever the body declares any method.
-    val accessor = s"    def $reprNameStr: $reprTypeStr = $$this$$.asInstanceOf[$reprTypeStr]"
-    val members = (accessor :: methodStrs).mkString("\n")
-
-    s"""
-       |  implicit class Ops$$$$newtype$tparamsDecl(val $$this$$: Type$tparamsRef) {
-       |$members
-       |  }""".stripMargin
+    stats.map {
+      case md: ModuleDef if md.name == companionName =>
+        val body = md.impl.body.map {
+          case ops @ TypeDef(opsName, opsImpl: Template) if opsName.toString == OpsClassName =>
+            cpy.TypeDef(ops)(opsName, cpy.Template(opsImpl)(body = opsImpl.body ++ defs))
+          case other => other
+        }
+        untpd.ModuleDef(md.name, cpy.Template(md.impl)(body = body)).withMods(md.mods).withSpan(md.span)
+      case other => other
+    }
 
   /** Rewrite method body: replace bare references to the constructor param with `$this$.asInstanceOf[ReprType]`. Done
     * at the tree level — only `Ident(reprName)` is replaced. Member selections like `Select(_, reprName)` (e.g.
     * `Refined.value` when the param is also named `value`) are intentionally left alone.
     */
-  private def rewriteBodyStr(body: Tree, reprNameStr: String, reprTypeStr: String)(using Context): String =
-    val sentinel = "__newtype_repr_reference_sentinel__"
+  private def rewriteBody(body: Tree, reprNameStr: String, reprTpt: Tree)(using Context): Tree =
     val rewriter = new UntypedTreeMap:
       override def transform(tree: Tree)(using Context): Tree = tree match
-        case Ident(name) if name.toString == reprNameStr =>
-          Ident(termName(sentinel))
+        case Ident(name) if name.isTermName && name.toString == reprNameStr =>
+          TypeApply(Select(Ident(termName("$this$")), nme.asInstanceOf_), List(reprTpt)).withSpan(tree.span)
         case _ => super.transform(tree)
-    val rewritten = rewriter.transform(body)
-    plain(rewritten).replace(sentinel, s"$$this$$.asInstanceOf[$reprTypeStr]")
+    rewriter.transform(body)
 
   /** Print a type parameter of the newtype as source, from its tree.
     *
